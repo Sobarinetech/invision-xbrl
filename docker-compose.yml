@@ -1,0 +1,56 @@
+name: financial-conversion
+services:
+  financial-conversion:
+    image: ghcr.io/sobarinetech/financial-conversion:latest
+    container_name: financial-conversion
+    expose:
+      - "8080"
+    environment:
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-25000000}
+      MAX_CONCURRENCY: ${MAX_CONCURRENCY:-2}
+      JOB_TIMEOUT_SECONDS: ${JOB_TIMEOUT_SECONDS:-120}
+    networks: [conversion_internal]
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp:size=128m,noexec,nosuid]
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  financial-conversion-gateway:
+    image: ghcr.io/sobarinetech/financial-conversion-gateway:latest
+    container_name: financial-conversion-gateway
+    expose:
+      - "8081"
+    environment:
+      UPSTREAM: http://financial-conversion:8080
+      API_KEY: ${CONVERSION_GATEWAY_API_KEY:?CONVERSION_GATEWAY_API_KEY must be set}
+      MAX_BODY_BYTES: ${MAX_UPLOAD_BYTES:-25000000}
+    depends_on: [financial-conversion]
+    networks: [conversion_internal, traefik_proxy]
+    restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp:size=64m,noexec,nosuid]
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=${TRAEFIK_NETWORK_NAME:-traefik_proxy}
+      - traefik.http.routers.financial-conversion-gateway.rule=Host(`${CONVERSION_HOST:?CONVERSION_HOST must be set}`)
+      - traefik.http.routers.financial-conversion-gateway.entrypoints=websecure
+      - traefik.http.routers.financial-conversion-gateway.tls=true
+      - traefik.http.services.financial-conversion-gateway.loadbalancer.server.port=8081
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+networks:
+  conversion_internal:
+    name: financial_conversion_internal
+    driver: bridge
+    internal: true
+  traefik_proxy:
+    name: ${TRAEFIK_NETWORK_NAME:-traefik_proxy}
+    external: true
