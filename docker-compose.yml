@@ -29,8 +29,8 @@ services:
   financial-conversion-gateway:
     image: ghcr.io/sobarinetech/financial-conversion-gateway:latest
     container_name: financial-conversion-gateway
-    ports:
-      - "127.0.0.1:18081:8081"
+    expose:
+      - "8081"
     environment:
       UPSTREAM: "http://financial-conversion:8080"
       API_KEY: "${CONVERSION_GATEWAY_API_KEY:?CONVERSION_GATEWAY_API_KEY must be set}"
@@ -39,6 +39,7 @@ services:
       - financial-conversion
     networks:
       - conversion_internal
+      - traefik_network
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -47,6 +48,14 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=64m,noexec,nosuid
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=rag-embeddings_default"
+      - "traefik.http.routers.financial-conversion.rule=Host(`conversion.evertechnologies.in`)"
+      - "traefik.http.routers.financial-conversion.entrypoints=websecure"
+      - "traefik.http.routers.financial-conversion.tls=true"
+      - "traefik.http.routers.financial-conversion.tls.certresolver=letsencrypt"
+      - "traefik.http.services.financial-conversion.loadbalancer.server.port=8081"
     logging:
       driver: json-file
       options:
@@ -56,4 +65,7 @@ services:
 networks:
   conversion_internal:
     name: financial_conversion_internal
+    external: true
+  traefik_network:
+    name: rag-embeddings_default
     external: true
