@@ -66,6 +66,7 @@ networks:
   conversion_internal:
     name: financial_conversion_internal
     external: true
+
   traefik_network:
     name: rag-embeddings_default
     external: true
