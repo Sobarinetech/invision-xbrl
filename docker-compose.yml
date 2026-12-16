@@ -1,62 +1,93 @@
 name: invision-xbrl
+
 services:
   financial-conversion:
     image: ghcr.io/sobarinetech/financial-conversion:latest
     container_name: financial-conversion
-    expose: ["8080"]
+    expose:
+      - "8080"
+
     environment:
       API_KEY: "${INTERNAL_APP_API_KEY:?INTERNAL_APP_API_KEY must be set}"
-      DATA_DIR: /app/data
-      CONFIG_PATH: /app/concept_map.json
-      TAXONOMY_DIR: /app/taxonomies
+      DATA_DIR: "/app/data"
+      CONFIG_PATH: "/app/concept_map.json"
+      TAXONOMY_DIR: "/app/taxonomies"
       MAX_UPLOAD_BYTES: "${MAX_UPLOAD_BYTES:-25000000}"
       MAX_CONCURRENCY: "${MAX_CONCURRENCY:-2}"
       JOB_TIMEOUT_SECONDS: "${JOB_TIMEOUT_SECONDS:-120}"
+
     volumes:
       - /docker/invision-xbrl/runtime/data:/app/data
       - /docker/invision-xbrl/taxonomies:/app/taxonomies:ro
       - /docker/invision-xbrl/config/concept_map.json:/app/concept_map.json:ro
-    networks: [conversion_internal]
+
+    networks:
+      - conversion_internal
+
     restart: unless-stopped
-    security_opt: [no-new-privileges:true]
-    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     read_only: true
-    tmpfs: [/tmp:size=128m,noexec,nosuid]
+
+    tmpfs:
+      - /tmp:size=128m,noexec,nosuid
+
     logging:
       driver: json-file
-      options: {max-size: "10m", max-file: "3"}
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   financial-conversion-gateway:
     image: ghcr.io/sobarinetech/financial-conversion-gateway:latest
     container_name: financial-conversion-gateway
-    expose: ["8081"]
+    expose:
+      - "8081"
+
     environment:
-      UPSTREAM: http://financial-conversion:8080
+      UPSTREAM: "http://financial-conversion:8080"
       API_KEY: "${CONVERSION_GATEWAY_API_KEY:?CONVERSION_GATEWAY_API_KEY must be set}"
       MAX_BODY_BYTES: "${MAX_UPLOAD_BYTES:-25000000}"
-    depends_on: [financial-conversion]
-    networks: [conversion_internal, traefik_network]
+
+    depends_on:
+      - financial-conversion
+
+    networks:
+      - conversion_internal
+      - traefik_network
+
     restart: unless-stopped
-    security_opt: [no-new-privileges:true]
-    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     read_only: true
-    tmpfs: [/tmp:size=64m,noexec,nosuid]
+
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+
     labels:
-      - traefik.enable=true
-      - traefik.docker.network=rag-embeddings_default
-      - traefik.http.routers.financial-conversion.rule=Host(`conversion.evertechnologies.in`)
-      - traefik.http.routers.financial-conversion.entrypoints=websecure
-      - traefik.http.routers.financial-conversion.tls=true
-      - traefik.http.routers.financial-conversion.tls.certresolver=letsencrypt
-      - traefik.http.services.financial-conversion.loadbalancer.server.port=8081
+      - "traefik.enable=true"
+      - "traefik.docker.network=rag-embeddings_default"
+      - "traefik.http.routers.financial-conversion.rule=Host(`conversion.evertechnologies.in`)"
+      - "traefik.http.routers.financial-conversion.entrypoints=websecure"
+      - "traefik.http.routers.financial-conversion.tls=true"
+      - "traefik.http.routers.financial-conversion.tls.certresolver=letsencrypt"
+      - "traefik.http.services.financial-conversion.loadbalancer.server.port=8081"
+
     logging:
       driver: json-file
-      options: {max-size: "10m", max-file: "3"}
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 networks:
   conversion_internal:
     name: financial_conversion_internal
     external: true
+
   traefik_network:
     name: rag-embeddings_default
     external: true
