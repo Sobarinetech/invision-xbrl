@@ -28,11 +28,6 @@ services:
     read_only: true
     tmpfs:
       - /tmp:size=128m,noexec,nosuid
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
 
   financial-conversion-gateway:
     image: ghcr.io/sobarinetech/financial-conversion-gateway:v0.4.0
@@ -64,11 +59,6 @@ services:
       - "traefik.http.routers.financial-conversion.tls=true"
       - "traefik.http.routers.financial-conversion.tls.certresolver=letsencrypt"
       - "traefik.http.services.financial-conversion.loadbalancer.server.port=8081"
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
 
 networks:
   conversion_internal:
