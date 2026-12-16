@@ -2,7 +2,7 @@ name: invision-xbrl
 
 services:
   financial-conversion:
-    image: ghcr.io/sobarinetech/financial-conversion:v0.4.0
+    image: ghcr.io/sobarinetech/financial-conversion:v0.4.1
     container_name: financial-conversion
     expose:
       - "8080"
@@ -30,7 +30,7 @@ services:
       - /tmp:size=128m,noexec,nosuid
 
   financial-conversion-gateway:
-    image: ghcr.io/sobarinetech/financial-conversion-gateway:v0.4.0
+    image: ghcr.io/sobarinetech/financial-conversion-gateway:v0.4.1
     container_name: financial-conversion-gateway
     expose:
       - "8081"
