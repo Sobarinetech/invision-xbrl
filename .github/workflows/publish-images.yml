@@ -8,6 +8,11 @@ permissions:
   contents: read
   packages: write
 
+env:
+  APP_IMAGE: ghcr.io/sobarinetech/financial-conversion
+  GATEWAY_IMAGE: ghcr.io/sobarinetech/financial-conversion-gateway
+  RELEASE_TAG: v0.4.0
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -27,11 +32,15 @@ jobs:
         with:
           context: ./app
           push: true
-          tags: ghcr.io/sobarinetech/financial-conversion:latest
+          tags: |
+            ${{ env.APP_IMAGE }}:${{ env.RELEASE_TAG }}
+            ${{ env.APP_IMAGE }}:latest
 
       - name: Build and publish gateway
         uses: docker/build-push-action@v6
         with:
           context: ./gateway
           push: true
-          tags: ghcr.io/sobarinetech/financial-conversion-gateway:latest
+          tags: |
+            ${{ env.GATEWAY_IMAGE }}:${{ env.RELEASE_TAG }}
+            ${{ env.GATEWAY_IMAGE }}:latest
