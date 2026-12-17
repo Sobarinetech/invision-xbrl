@@ -1,7 +1,7 @@
 name: invision-xbrl
 services:
   financial-conversion:
-    image: ghcr.io/sobarinetech/financial-conversion:v0.4.2
+    image: ghcr.io/sobarinetech/financial-conversion:v0.4.3
     container_name: financial-conversion
     expose: ["8080"]
     environment:
