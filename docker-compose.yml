@@ -1,14 +1,14 @@
 name: invision-xbrl
 services:
   financial-conversion:
-    image: ghcr.io/sobarinetech/financial-conversion:v0.4.3
+    image: ghcr.io/sobarinetech/financial-conversion:v0.5.0
     container_name: financial-conversion
     expose: ["8080"]
     environment:
       API_KEY: "${INTERNAL_APP_API_KEY:?INTERNAL_APP_API_KEY must be set}"
-      DATA_DIR: "/app/data"
-      CONFIG_PATH: "/app/concept_map.json"
-      TAXONOMY_DIR: "/app/taxonomies"
+      DATA_DIR: /app/data
+      CONFIG_PATH: /app/concept_map.json
+      TAXONOMY_DIR: /app/taxonomies
       MAX_UPLOAD_BYTES: "${MAX_UPLOAD_BYTES:-25000000}"
       MAX_CONCURRENCY: "${MAX_CONCURRENCY:-2}"
       JOB_TIMEOUT_SECONDS: "${JOB_TIMEOUT_SECONDS:-120}"
@@ -27,7 +27,7 @@ services:
     container_name: financial-conversion-gateway
     expose: ["8081"]
     environment:
-      UPSTREAM: "http://financial-conversion:8080"
+      UPSTREAM: http://financial-conversion:8080
       API_KEY: "${CONVERSION_GATEWAY_API_KEY:?CONVERSION_GATEWAY_API_KEY must be set}"
       MAX_BODY_BYTES: "${MAX_UPLOAD_BYTES:-25000000}"
     depends_on: [financial-conversion]
@@ -38,13 +38,13 @@ services:
     read_only: true
     tmpfs: [/tmp:size=64m,noexec,nosuid]
     labels:
-      - "traefik.enable=true"
-      - "traefik.docker.network=rag-embeddings_default"
-      - "traefik.http.routers.financial-conversion.rule=Host(`conversion.evertechnologies.in`)"
-      - "traefik.http.routers.financial-conversion.entrypoints=websecure"
-      - "traefik.http.routers.financial-conversion.tls=true"
-      - "traefik.http.routers.financial-conversion.tls.certresolver=letsencrypt"
-      - "traefik.http.services.financial-conversion.loadbalancer.server.port=8081"
+      - traefik.enable=true
+      - traefik.docker.network=rag-embeddings_default
+      - traefik.http.routers.financial-conversion.rule=Host(`conversion.evertechnologies.in`)
+      - traefik.http.routers.financial-conversion.entrypoints=websecure
+      - traefik.http.routers.financial-conversion.tls=true
+      - traefik.http.routers.financial-conversion.tls.certresolver=letsencrypt
+      - traefik.http.services.financial-conversion.loadbalancer.server.port=8081
 networks:
   conversion_internal:
     name: financial_conversion_internal
