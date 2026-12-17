@@ -1,17 +1,11 @@
 """
-Financial Conversion API v0.6.0
+Financial Conversion API v0.6.1
 
-Features:
-- Persistent SQLite jobs
-- CSV, JSON, XLSX/XLSM and PDF table extraction
-- Latest taxonomy selection
-- Exact and normalized concept mapping
-- Safe semantic fallback mapping
-- Taxonomy element validation
-- JSON result output
-- Raw XBRL output
-- Manual review overrides
-- Restart recovery for queued/processing jobs
+Pipeline:
+upload -> extract -> normalize -> map -> validate -> generate XBRL
+
+Facts are written only when their QName exists in the loaded taxonomy.
+Unmapped or ambiguous facts remain in review_required.
 """
 
 import asyncio
@@ -54,7 +48,10 @@ CONCURRENCY = max(1, int(os.getenv("MAX_CONCURRENCY", "2")))
 TIMEOUT = max(1, int(os.getenv("JOB_TIMEOUT_SECONDS", "120")))
 API_KEY = os.getenv("API_KEY", "")
 
-DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data")).resolve()
+DATA_DIR = Path(
+    os.getenv("DATA_DIR", "/app/data")
+).resolve()
+
 UPLOAD_DIR = DATA_DIR / "uploads"
 RESULT_DIR = DATA_DIR / "results"
 
@@ -70,7 +67,6 @@ DB_PATH = DATA_DIR / "jobs.db"
 
 LOCK = threading.Lock()
 QUEUE: asyncio.Queue[str] = asyncio.Queue()
-
 
 NS_XSD = "http://www.w3.org/2001/XMLSchema"
 NS_XBRLI = "http://www.xbrl.org/2003/instance"
@@ -150,28 +146,15 @@ def pending_job_ids():
 
 
 # ---------------------------------------------------------------------
-# Utility functions
+# General helpers
 # ---------------------------------------------------------------------
 
 def normalize(value: str) -> str:
-    """
-    Makes labels comparable.
-
-    RevenueFromOperations
-    Revenue From Operations
-    revenue-from-operations
-
-    all normalize to the same value.
-    """
     return re.sub(
         r"[^a-z0-9]+",
         "",
         str(value).lower(),
     )
-
-
-def safe_xml_text(value) -> str:
-    return str(value).strip()
 
 
 def parse_number(value) -> Optional[Decimal]:
@@ -195,13 +178,21 @@ def parse_number(value) -> Optional[Decimal]:
     return -number if negative else number
 
 
-def version_key(value: dict):
-    """
-    Extracts the newest year/date from path, schema_ref or version.
+def public_job(job: dict) -> dict:
+    hidden = {
+        "taxonomy_config",
+        "extracted_internal",
+        "overrides",
+    }
 
-    Example:
-    2018-03-31 < 2020-03-31 < 2022-09-30
-    """
+    return {
+        key: value
+        for key, value in job.items()
+        if key not in hidden
+    }
+
+
+def version_key(value: dict):
     source = " ".join(
         str(value.get(field, ""))
         for field in ("schema_ref", "path", "version")
@@ -229,20 +220,6 @@ def version_key(value: dict):
     return max(versions)
 
 
-def public_job(job: dict) -> dict:
-    hidden = {
-        "taxonomy_config",
-        "extracted_internal",
-        "overrides",
-    }
-
-    return {
-        key: value
-        for key, value in job.items()
-        if key not in hidden
-    }
-
-
 # ---------------------------------------------------------------------
 # Taxonomy configuration
 # ---------------------------------------------------------------------
@@ -257,51 +234,43 @@ def load_config() -> dict:
     )
 
 
-def taxonomy_config(requested_name: str):
+def taxonomy_config(requested: str):
     config = load_config().get("taxonomies", {})
 
     aliases = {
         "in-bse-fin": "mca_ind_as",
         "in_bse_fin": "mca_ind_as",
         "mca-ind-as": "mca_ind_as",
-        "mca_ind_as": "mca_ind_as",
     }
 
-    requested_name = aliases.get(
-        requested_name.lower(),
-        requested_name,
+    requested = aliases.get(
+        requested.lower(),
+        requested,
     )
 
-    if requested_name in config:
-        return requested_name, config[requested_name]
+    if requested in config:
+        return requested, config[requested]
 
-    requested_normalized = normalize(requested_name)
-    candidates = []
+    requested_normalized = normalize(requested)
+    matching = []
 
     for key, value in config.items():
         path = str(value.get("path", ""))
 
-        candidates.append((key, value))
-
         if normalize(key) == requested_normalized:
-            return key, value
+            matching.append((key, value))
+            continue
 
         if normalize(path) == requested_normalized:
-            return key, value
+            matching.append((key, value))
+            continue
 
-    # Fallback for partial names.
-    matching = []
-
-    for key, value in candidates:
-        combined = normalize(
-            f"{key} {value.get('path', '')}"
-        )
+        combined = normalize(f"{key} {path}")
 
         if requested_normalized in combined:
             matching.append((key, value))
 
     if matching:
-        # Latest version wins.
         matching.sort(
             key=lambda item: (
                 version_key(item[1]),
@@ -315,7 +284,7 @@ def taxonomy_config(requested_name: str):
     raise HTTPException(
         status_code=400,
         detail=(
-            f"unknown taxonomy '{requested_name}'. "
+            f"unknown taxonomy '{requested}'. "
             f"Known: {sorted(config)}"
         ),
     )
@@ -323,14 +292,14 @@ def taxonomy_config(requested_name: str):
 
 @lru_cache(maxsize=32)
 def load_taxonomy_elements(taxonomy_name: str) -> frozenset:
-    """
-    Loads actual global XSD element names from the selected taxonomy.
-    """
     _, taxonomy = taxonomy_config(taxonomy_name)
 
-    relative_path = taxonomy.get("path", taxonomy_name)
-    root = TAXONOMY_ROOT / relative_path
+    relative_path = taxonomy.get(
+        "path",
+        taxonomy_name,
+    )
 
+    root = TAXONOMY_ROOT / relative_path
     elements = set()
 
     if not root.exists():
@@ -356,145 +325,6 @@ def load_taxonomy_elements(taxonomy_name: str) -> frozenset:
 
 
 # ---------------------------------------------------------------------
-# Mapping
-# ---------------------------------------------------------------------
-
-SEMANTIC_GROUPS = {
-    "totalexpenses": {
-        "totalexpenses",
-        "totalexpense",
-        "expenses",
-        "totalexpenditure",
-    },
-    "profitloss": {
-        "profitloss",
-        "netprofit",
-        "netincome",
-        "profitaftertax",
-        "profitfortheperiod",
-    },
-    "earningspersharebasic": {
-        "earningspersharebasic",
-        "basiceps",
-        "epsbasic",
-        "basicearningspershare",
-    },
-    "totalassets": {
-        "totalassets",
-        "assets",
-    },
-    "totalliabilities": {
-        "totalliabilities",
-        "liabilities",
-    },
-    "equity": {
-        "equity",
-        "totalequity",
-        "equityattributabletoowners",
-    },
-    "revenuefromoperations": {
-        "revenuefromoperations",
-        "revenue",
-        "turnover",
-    },
-    "otherincome": {
-        "otherincome",
-    },
-    "profitbeforetax": {
-        "profitbeforetax",
-        "profitbeforetaxation",
-    },
-}
-
-
-def concept_qname(label: str, taxonomy: dict) -> Optional[str]:
-    aliases = taxonomy.get("aliases", {})
-    concepts = taxonomy.get("concepts", {})
-    labels = taxonomy.get("labels", {})
-
-    # 1. Exact alias.
-    if label in aliases:
-        return aliases[label]
-
-    # 2. Normalized alias.
-    target = normalize(label)
-
-    for alias, qname in aliases.items():
-        if normalize(alias) == target:
-            return qname
-
-    # 3. Exact concept-name fallback.
-    hits = []
-
-    for concept_name, concept in concepts.items():
-        if normalize(concept_name) == target:
-            qname = concept.get("qname")
-
-            if qname:
-                hits.append(qname)
-
-    if len(set(hits)) == 1:
-        return hits[0]
-
-    # 4. Label fallback.
-    for concept_name, concept_labels in labels.items():
-        if not isinstance(concept_labels, list):
-            continue
-
-        for concept_label in concept_labels:
-            if normalize(concept_label) == target:
-                concept = concepts.get(concept_name, {})
-                qname = concept.get("qname")
-
-                if qname:
-                    hits.append(qname)
-
-    if len(set(hits)) == 1:
-        return hits[0]
-
-    # 5. Semantic fallback.
-    selected_group = None
-
-    for group_name, terms in SEMANTIC_GROUPS.items():
-        if target in terms:
-            selected_group = terms
-            break
-
-    if not selected_group:
-        return None
-
-    semantic_hits = []
-
-    for concept_name, concept in concepts.items():
-        searchable = [
-            concept_name,
-            concept.get("label", ""),
-        ]
-
-        searchable.extend(
-            labels.get(concept_name, [])
-            if isinstance(labels.get(concept_name, []), list)
-            else []
-        )
-
-        combined = normalize(" ".join(searchable))
-
-        if any(term in combined for term in selected_group):
-            qname = concept.get("qname")
-
-            if qname:
-                semantic_hits.append(qname)
-
-    unique_hits = set(semantic_hits)
-
-    # Only use fallback when exactly one concept is found.
-    if len(unique_hits) == 1:
-        return next(iter(unique_hits))
-
-    return None
-
-
-# ---------------------------------------------------------------------
 # Extraction
 # ---------------------------------------------------------------------
 
@@ -517,7 +347,7 @@ def rows_to_facts(rows: list, default_label: str):
     warnings = []
 
     for row in rows:
-        clean_row = {
+        row = {
             str(key).strip(): value
             for key, value in row.items()
             if key is not None
@@ -526,20 +356,20 @@ def rows_to_facts(rows: list, default_label: str):
         label = None
 
         for key in LABEL_KEYS:
-            if clean_row.get(key):
-                label = str(clean_row[key]).strip()
+            if row.get(key):
+                label = str(row[key]).strip()
                 break
 
         label = label or default_label or "UNSPECIFIED"
 
         identifiers = {
             key: value
-            for key, value in clean_row.items()
+            for key, value in row.items()
             if not PERIOD_PATTERN.match(key)
             and key not in LABEL_KEYS
         }
 
-        for column, raw_value in clean_row.items():
+        for column, raw_value in row.items():
             match = PERIOD_PATTERN.match(column)
 
             if not match:
@@ -554,7 +384,9 @@ def rows_to_facts(rows: list, default_label: str):
             end_year_text = match.group(2)
 
             if len(end_year_text) == 2:
-                end_year = int(str(start_year)[:2] + end_year_text)
+                end_year = int(
+                    str(start_year)[:2] + end_year_text
+                )
             else:
                 end_year = int(end_year_text)
 
@@ -592,7 +424,10 @@ def extract_file(
 
     if name.endswith(".json"):
         payload = json.loads(
-            data.decode("utf-8", errors="replace")
+            data.decode(
+                "utf-8",
+                errors="replace",
+            )
         )
 
         rows = (
@@ -610,7 +445,10 @@ def extract_file(
         rows = list(
             csv.DictReader(
                 io.StringIO(
-                    data.decode("utf-8-sig", errors="replace")
+                    data.decode(
+                        "utf-8-sig",
+                        errors="replace",
+                    )
                 )
             )
         )
@@ -665,7 +503,7 @@ def extract_file(
 
         if not result["tables"]:
             result["warnings"].append(
-                "No PDF tables found. The PDF may be scanned and require OCR."
+                "No PDF tables found. OCR may be required."
             )
         else:
             result["warnings"].append(
@@ -681,59 +519,210 @@ def extract_file(
 
 
 # ---------------------------------------------------------------------
+# Mapping
+# ---------------------------------------------------------------------
+
+SEMANTIC_GROUPS = {
+    "totalexpenses": {
+        "totalexpenses",
+        "totalexpense",
+        "expenses",
+        "totalexpenditure",
+    },
+    "profitloss": {
+        "profitloss",
+        "netprofit",
+        "netincome",
+        "profitaftertax",
+        "profitfortheperiod",
+    },
+    "earningspersharebasic": {
+        "earningspersharebasic",
+        "basiceps",
+        "epsbasic",
+        "basicearningspershare",
+    },
+    "totalassets": {
+        "totalassets",
+        "assets",
+    },
+    "totalliabilities": {
+        "totalliabilities",
+        "liabilities",
+    },
+    "equity": {
+        "equity",
+        "totalequity",
+        "equityattributabletoowners",
+    },
+    "revenuefromoperations": {
+        "revenuefromoperations",
+        "revenue",
+        "turnover",
+    },
+    "otherincome": {
+        "otherincome",
+    },
+    "profitbeforetax": {
+        "profitbeforetax",
+        "profitbeforetaxation",
+    },
+}
+
+
+def concept_qname(
+    label: str,
+    taxonomy: dict,
+) -> Optional[str]:
+    aliases = taxonomy.get("aliases", {})
+    concepts = taxonomy.get("concepts", {})
+    labels = taxonomy.get("labels", {})
+
+    if label in aliases:
+        return aliases[label]
+
+    target = normalize(label)
+
+    for alias, qname in aliases.items():
+        if normalize(alias) == target:
+            return qname
+
+    hits = []
+
+    for concept_name, concept in concepts.items():
+        if normalize(concept_name) == target:
+            qname = concept.get("qname")
+
+            if qname:
+                hits.append(qname)
+
+    if len(set(hits)) == 1:
+        return hits[0]
+
+    for concept_name, concept_labels in labels.items():
+        if not isinstance(concept_labels, list):
+            continue
+
+        for concept_label in concept_labels:
+            if normalize(concept_label) == target:
+                concept = concepts.get(
+                    concept_name,
+                    {},
+                )
+
+                qname = concept.get("qname")
+
+                if qname:
+                    hits.append(qname)
+
+    if len(set(hits)) == 1:
+        return hits[0]
+
+    selected_terms = None
+
+    for group_name, terms in SEMANTIC_GROUPS.items():
+        if target in terms:
+            selected_terms = terms
+            break
+
+    if not selected_terms:
+        return None
+
+    semantic_hits = []
+
+    for concept_name, concept in concepts.items():
+        searchable = [
+            concept_name,
+            concept.get("label", ""),
+        ]
+
+        stored_labels = labels.get(
+            concept_name,
+            [],
+        )
+
+        if isinstance(stored_labels, list):
+            searchable.extend(stored_labels)
+
+        searchable_text = normalize(
+            " ".join(searchable)
+        )
+
+        if any(
+            term in searchable_text
+            for term in selected_terms
+        ):
+            qname = concept.get("qname")
+
+            if qname:
+                semantic_hits.append(qname)
+
+    unique_hits = set(semantic_hits)
+
+    if len(unique_hits) == 1:
+        return next(iter(unique_hits))
+
+    return None
+
+
+# ---------------------------------------------------------------------
 # XBRL generation
 # ---------------------------------------------------------------------
 
 def split_qname(qname: str):
     prefix, separator, local_name = qname.partition(":")
 
-    if not separator or not prefix or not local_name:
+    if not separator:
         return None, None
 
     return prefix, local_name
 
 
-def build_xbrl(job: dict, mapped_facts: list) -> Optional[str]:
+def build_xbrl(
+    job: dict,
+    mapped_facts: list,
+) -> Optional[str]:
     if not mapped_facts:
         return None
 
     taxonomy = job["taxonomy_config"]
-    namespaces = taxonomy.get("namespaces", {})
+    namespaces = dict(
+        taxonomy.get("namespaces", {})
+    )
 
-    # Ensure required namespaces exist.
-    namespaces = dict(namespaces)
     namespaces.setdefault("xbrli", NS_XBRLI)
     namespaces.setdefault("link", NS_LINK)
     namespaces.setdefault("xlink", NS_XLINK)
     namespaces.setdefault("iso4217", NS_ISO4217)
 
-    root = ET.Element(
-        f"{{{NS_XBRLI}}}xbrl"
-    )
-
     for prefix, uri in namespaces.items():
         ET.register_namespace(prefix, uri)
 
-    schema_ref = taxonomy.get("schema_ref", "")
+    root = ET.Element(
+        f"{{{NS_XBRLI}}}xbrl"
+    )
 
     ET.SubElement(
         root,
         f"{{{NS_LINK}}}schemaRef",
         {
             f"{{{NS_XLINK}}}type": "simple",
-            f"{{{NS_XLINK}}}href": schema_ref,
+            f"{{{NS_XLINK}}}href": taxonomy.get(
+                "schema_ref",
+                "",
+            ),
         },
     )
 
-    contexts = {}
+    context_ids = {}
 
     for fact in mapped_facts:
-        context_key = (
+        period_key = (
             fact["start"],
             fact["end"],
         )
 
-        if context_key in contexts:
+        if period_key in context_ids:
             continue
 
         context_id = (
@@ -743,7 +732,7 @@ def build_xbrl(job: dict, mapped_facts: list) -> Optional[str]:
             + fact["end"].replace("-", "")
         )
 
-        contexts[context_key] = context_id
+        context_ids[period_key] = context_id
 
         context = ET.SubElement(
             root,
@@ -768,7 +757,8 @@ def build_xbrl(job: dict, mapped_facts: list) -> Optional[str]:
         )
 
         identifier.text = str(
-            job.get("entity_id") or "UNKNOWN_ENTITY"
+            job.get("entity_id")
+            or "UNKNOWN_ENTITY"
         )
 
         period = ET.SubElement(
@@ -797,7 +787,9 @@ def build_xbrl(job: dict, mapped_facts: list) -> Optional[str]:
         f"{{{NS_XBRLI}}}measure",
     ).text = "iso4217:INR"
 
-    elements = load_taxonomy_elements(job["taxonomy"])
+    valid_elements = load_taxonomy_elements(
+        job["taxonomy"]
+    )
 
     for fact in mapped_facts:
         prefix, local_name = split_qname(
@@ -812,23 +804,28 @@ def build_xbrl(job: dict, mapped_facts: list) -> Optional[str]:
         if not namespace_uri:
             continue
 
-        # Safety check before writing facts.
-        if elements and local_name not in elements:
+        if (
+            valid_elements
+            and local_name not in valid_elements
+        ):
             continue
 
         element = ET.SubElement(
             root,
             f"{{{namespace_uri}}}{local_name}",
             {
-                "contextRef": contexts[
-                    (fact["start"], fact["end"])
+                "contextRef": context_ids[
+                    (
+                        fact["start"],
+                        fact["end"],
+                    )
                 ],
                 "unitRef": "INR",
                 "decimals": "0",
             },
         )
 
-        element.text = safe_xml_text(fact["value"])
+        element.text = str(fact["value"])
 
     xml_bytes = ET.tostring(
         root,
@@ -845,34 +842,71 @@ def build_xbrl(job: dict, mapped_facts: list) -> Optional[str]:
 # Job processing
 # ---------------------------------------------------------------------
 
-def build_result(job: dict, extracted: dict) -> dict:
-    _, taxonomy = taxonomy_config(job["taxonomy"])
-
-    elements = load_taxonomy_elements(
+def build_result(
+    job: dict,
+    extracted: dict,
+) -> dict:
+    taxonomy_name, taxonomy = taxonomy_config(
         job["taxonomy"]
     )
 
-    issues = list(extracted.get("warnings", []))
-    unmapped = {}
+    # Critical fix: build_xbrl() and review logic use this.
+    job["taxonomy"] = taxonomy_name
+    job["taxonomy_config"] = taxonomy
+
+    elements = load_taxonomy_elements(
+        taxonomy_name
+    )
+
+    issues = list(
+        extracted.get("warnings", [])
+    )
+
+    if not elements:
+        issues.append(
+            "No XSD elements found for selected taxonomy."
+        )
+
+    if job.get("scale") is None:
+        issues.append(
+            "scale not supplied."
+        )
+
+    if not job.get("entity_id"):
+        issues.append(
+            "entity_id (CIN or scrip code) not supplied."
+        )
+
+    if not taxonomy.get("schema_ref"):
+        issues.append(
+            "schema_ref missing in concept_map.json."
+        )
+
+    aliases = dict(
+        taxonomy.get("aliases", {})
+    )
+
+    aliases.update(
+        job.get("overrides", {})
+    )
+
+    mapping = dict(taxonomy)
+    mapping["aliases"] = aliases
+
     mapped = []
-
-    aliases = taxonomy.get("aliases", {})
-    overrides = job.get("overrides", {})
-
-    combined_mapping = dict(aliases)
-    combined_mapping.update(overrides)
+    unmapped = {}
 
     for fact in extracted.get("facts", []):
         label = fact["label"]
+
         qname = concept_qname(
             label,
-            {
-                **taxonomy,
-                "aliases": combined_mapping,
-            },
+            mapping,
         )
 
-        prefix, local_name = split_qname(qname or "")
+        prefix, local_name = split_qname(
+            qname or ""
+        )
 
         if not qname:
             unmapped[label] = "no mapping"
@@ -884,7 +918,10 @@ def build_result(job: dict, extracted: dict) -> dict:
             )
             continue
 
-        namespaces = taxonomy.get("namespaces", {})
+        namespaces = taxonomy.get(
+            "namespaces",
+            {},
+        )
 
         if prefix not in namespaces:
             unmapped[label] = (
@@ -893,7 +930,10 @@ def build_result(job: dict, extracted: dict) -> dict:
             )
             continue
 
-        if elements and local_name not in elements:
+        if (
+            elements
+            and local_name not in elements
+        ):
             unmapped[label] = (
                 f"'{qname}' not found in loaded taxonomy"
             )
@@ -921,19 +961,9 @@ def build_result(job: dict, extracted: dict) -> dict:
 
     if len(bases) > 1:
         issues.append(
-            "Multiple bases found in one file. "
-            "Standalone and consolidated data should "
-            "be submitted separately."
-        )
-
-    if not job.get("entity_id"):
-        issues.append(
-            "entity_id was not supplied."
-        )
-
-    if not taxonomy.get("schema_ref"):
-        issues.append(
-            "schema_ref is missing."
+            "Multiple bases found. "
+            "Standalone and consolidated data "
+            "should be submitted separately."
         )
 
     xml = build_xbrl(
@@ -949,7 +979,7 @@ def build_result(job: dict, extracted: dict) -> dict:
 
     return {
         "job_id": job["id"],
-        "taxonomy": job["taxonomy"],
+        "taxonomy": taxonomy_name,
         "status": status,
         "xbrl": xml,
         "mapped_facts": len(mapped),
@@ -959,8 +989,7 @@ def build_result(job: dict, extracted: dict) -> dict:
         "tables": extracted.get("tables", []),
         "note": (
             "ready_for_validation means mapped and complete, "
-            "not filing-valid. Validate with the applicable "
-            "XBRL validator before filing."
+            "not filing-valid. Validate before filing."
         ),
     }
 
@@ -1005,7 +1034,7 @@ def authenticate(
 
 
 # ---------------------------------------------------------------------
-# Lifespan and workers
+# Worker lifecycle
 # ---------------------------------------------------------------------
 
 @asynccontextmanager
@@ -1028,7 +1057,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Financial Conversion API",
-    version="0.6.0",
+    version="0.6.1",
     lifespan=lifespan,
 )
 
@@ -1108,7 +1137,7 @@ async def healthz():
     return {
         "status": "ok",
         "service": "financial-conversion",
-        "version": "0.6.0",
+        "version": "0.6.1",
     }
 
 
@@ -1130,9 +1159,13 @@ async def create_job(
             detail="filename required",
         )
 
-    taxonomy_name, _ = taxonomy_config(taxonomy)
+    taxonomy_name, _ = taxonomy_config(
+        taxonomy
+    )
 
-    data = await file.read(MAX_UPLOAD + 1)
+    data = await file.read(
+        MAX_UPLOAD + 1
+    )
 
     if len(data) > MAX_UPLOAD:
         raise HTTPException(
@@ -1141,7 +1174,6 @@ async def create_job(
         )
 
     job_id = str(uuid.uuid4())
-
     digest = hashlib.sha256(data).hexdigest()
 
     (UPLOAD_DIR / job_id).write_bytes(data)
@@ -1193,6 +1225,7 @@ async def job_status(job_id: str):
             "result",
             "extracted_internal",
             "overrides",
+            "taxonomy_config",
         }
     }
 
@@ -1332,7 +1365,10 @@ async def review_job(
             detail="mappings must be an object",
         )
 
-    job.setdefault("overrides", {}).update(mappings)
+    job.setdefault(
+        "overrides",
+        {},
+    ).update(mappings)
 
     if body.get("scale") is not None:
         job["scale"] = body["scale"]
@@ -1340,7 +1376,10 @@ async def review_job(
     if body.get("entity_id") is not None:
         job["entity_id"] = body["entity_id"]
 
-    result = process_job(job, None)
+    result = process_job(
+        job,
+        None,
+    )
 
     job["result"] = result
     job["status"] = result["status"]
