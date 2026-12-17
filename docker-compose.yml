@@ -1,14 +1,13 @@
 name: invision-xbrl
 services:
   financial-conversion:
-    image: ghcr.io/sobarinetech/financial-conversion:v0.5.0
+    image: ghcr.io/sobarinetech/financial-conversion:v0.5.1
     container_name: financial-conversion
     expose: ["8080"]
     environment:
       API_KEY: "${INTERNAL_APP_API_KEY:?INTERNAL_APP_API_KEY must be set}"
       DATA_DIR: /app/data
       CONFIG_PATH: /app/concept_map.json
-      TAXONOMY_DIR: /app/taxonomies
       MAX_UPLOAD_BYTES: "${MAX_UPLOAD_BYTES:-25000000}"
       MAX_CONCURRENCY: "${MAX_CONCURRENCY:-2}"
       JOB_TIMEOUT_SECONDS: "${JOB_TIMEOUT_SECONDS:-120}"
